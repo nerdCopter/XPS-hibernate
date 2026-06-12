@@ -3,7 +3,7 @@
 ## Current Status: WORKING on driver 595 (June 12, 2026)
 
 Sequential hibernation (hibernate → wake → hibernate again) confirmed working.
-Restore script: `sudo bash scripts/fix-595-d0-prewake.sh`
+Restore script: `sudo bash scripts/fix-xps-i915-nvidia-595-hibernate.sh`
 
 ---
 
@@ -38,8 +38,8 @@ nvidia-resume.service     — enabled
 ```
 
 ### Service drop-ins (THE FIX — must exist)
-`/etc/systemd/system/nvidia-hibernate.service.d/d0-prewake.conf`
-`/etc/systemd/system/nvidia-suspend.service.d/d0-prewake.conf`
+`/etc/systemd/system/nvidia-hibernate.service.d/force-d0.conf`
+`/etc/systemd/system/nvidia-suspend.service.d/force-d0.conf`
 ```ini
 [Service]
 ExecStartPre=/bin/sh -c 'echo on > /sys/bus/pci/devices/0000:01:00.0/power/control'
@@ -116,7 +116,7 @@ nvidia-resume.service     — enabled
 |---|---|---|
 | DPM=0x00 works | Yes — GPU stays at D0 | Ignored |
 | UseKernelSuspendNotifiers | Not valid on 580 | Ignored on TU117M |
-| Sequential hibernate fix | DPM=0x00 | ExecStartPre d0-prewake drop-in |
+| Sequential hibernate fix | DPM=0x00 | ExecStartPre force-d0 drop-in |
 | Idle GPU power | +2-5W (D0 always) | Normal (D3 allowed, woken only at hibernate) |
 
 ---
@@ -142,7 +142,7 @@ With DPM=0x01/0x02, GPU enters D3 between hibernations. On second hibernate,
 `nv_pmops_freeze` attempts to save VRAM from an inaccessible GPU → -EIO → hard lockup.
 DPM=0x00 keeps GPU at D0 always. **Action:** `NVreg_DynamicPowerManagement=0x00` (580 only).
 
-### Fix 5 — ExecStartPre d0-prewake drop-in (fixed sequential hibernate on 595)
+### Fix 5 — ExecStartPre force-d0 drop-in (fixed sequential hibernate on 595)
 DPM parameter ignored on 595/TU117M. GPU enters D3 via kernel runtime PM between
 hibernations. ExecStartPre sets `power/control=on` at hibernate time to wake GPU
 synchronously before the proc write. **Action:** Service drop-ins in

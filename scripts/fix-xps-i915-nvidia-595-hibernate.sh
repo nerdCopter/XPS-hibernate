@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CONFIRMED FIX — driver 595, sequential hibernate on XPS 9500 / GTX 1650 Ti (TU117M)
-# Run as root (sudo bash fix-595-d0-prewake.sh). No reboot required unless swap/resume
+# Run as root (sudo bash fix-xps-i915-nvidia-595-hibernate.sh). No reboot required unless swap/resume
 # was not previously configured (script will tell you if a reboot is needed).
 set -euo pipefail
 
@@ -59,12 +59,12 @@ install -m 644 "$REPO_DIR/configs/modprobe.d/zzz-nvidia-hibernate.conf" \
 
 # ExecStartPre drop-ins: wake GPU from D3 to D0 before proc write (the fix)
 mkdir -p /etc/systemd/system/nvidia-hibernate.service.d
-install -m 644 "$REPO_DIR/configs/systemd/nvidia-hibernate.service.d/d0-prewake.conf" \
-    /etc/systemd/system/nvidia-hibernate.service.d/d0-prewake.conf
+install -m 644 "$REPO_DIR/configs/systemd/nvidia-hibernate.service.d/force-d0.conf" \
+    /etc/systemd/system/nvidia-hibernate.service.d/force-d0.conf
 
 mkdir -p /etc/systemd/system/nvidia-suspend.service.d
-install -m 644 "$REPO_DIR/configs/systemd/nvidia-suspend.service.d/d0-prewake.conf" \
-    /etc/systemd/system/nvidia-suspend.service.d/d0-prewake.conf
+install -m 644 "$REPO_DIR/configs/systemd/nvidia-suspend.service.d/force-d0.conf" \
+    /etc/systemd/system/nvidia-suspend.service.d/force-d0.conf
 
 # GRUB drop-ins (survive grub-common upgrades)
 install -m 644 "$REPO_DIR/configs/grub.d/99-hibernate-iommu.cfg" \
