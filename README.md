@@ -8,13 +8,60 @@
 
 ---
 
+## Prerequisites — Swap / Resume Setup
+
+Hibernation requires a swap partition (not swapfile) at least as large as your RAM. This is machine-specific and must be done once before running the fix script.
+
+### 1. Verify swap is active and large enough
+
+```bash
+swapon --show        # must show a partition (TYPE=partition), not a file
+free -h              # swap Total should be >= RAM Total
+```
+
+### 2. Configure GRUB resume parameter
+
+```bash
+# Find your swap partition UUID
+SWAP_UUID=$(blkid -o value -s UUID $(swapon --show=NAME --noheadings | head -1))
+echo $SWAP_UUID      # verify it looks like a UUID
+
+# Add as a GRUB drop-in (survives grub-common upgrades)
+echo "GRUB_CMDLINE_LINUX_DEFAULT=\"\$GRUB_CMDLINE_LINUX_DEFAULT resume=UUID=$SWAP_UUID\"" \
+  | sudo tee /etc/default/grub.d/99-hibernate-resume.cfg
+
+sudo update-grub
+```
+
+### 3. Configure initramfs resume
+
+```bash
+SWAP_UUID=$(blkid -o value -s UUID $(swapon --show=NAME --noheadings | head -1))
+echo "resume=UUID=$SWAP_UUID" | sudo tee /etc/initramfs-tools/conf.d/resume
+sudo update-initramfs -u -k all
+```
+
+### 4. Verify after reboot
+
+```bash
+# Should show major:minor of your swap device (e.g. 259:3), not 0:0
+cat /sys/power/resume
+
+# Should show the swap UUID
+grep resume /proc/cmdline
+```
+
+> **Note:** The fix script (`fix-595-d0-prewake.sh`) automatically detects and configures swap/resume if not already set, so steps 2–3 above are handled for you on a fresh install.
+
+---
+
 ## Quick Fix
 
 ```bash
 sudo bash scripts/fix-595-d0-prewake.sh
 ```
 
-No reboot required. Test immediately with `sudo systemctl hibernate`.
+No reboot required for the NVIDIA fix. If swap/resume was just configured for the first time, reboot first, then test with `sudo systemctl hibernate`.
 
 ---
 
