@@ -1,159 +1,175 @@
-# Hibernation History & Post-Mortem (Dell XPS 15 9500)
+# Hibernation History, Status & Configuration Reference (Dell XPS 15 9500)
 
-## Current Status: WORKING on driver 595 (June 12, 2026)
+## Current Status: WORKING on Driver 595 (Audited September 18, 2026)
 
-Sequential hibernation (hibernate → wake → hibernate again) confirmed working.
-Restore script: `sudo bash scripts/fix-xps-i915-nvidia-595-hibernate.sh`
+- **Operational Method:** Triggered reliably via keyboard/desktop shortcut:
+  ```bash
+  bash -lc '~/scripts/hibernate-safe.sh'
+  ```
+- **Stability:** Sequential hibernation (`hibernate → wake → hibernate again`) is confirmed stable and working well under prolonged usage (multi-day uptimes).
+- **Environment:**
+  - **OS:** Ubuntu 24.04 LTS (Xubuntu / XFCE)
+  - **Kernel:** `6.14.8-061408-generic`
+  - **Hardware:** Dell XPS 15 9500
+  - **Graphics:** Intel UHD Graphics (i915 Optimus) + NVIDIA GeForce GTX 1650 Ti Mobile (TU117M, PCI `0000:01:00.0`)
+  - **NVIDIA Driver:** Kernel module `595.84`, userspace libraries `595.91.07`
 
 ---
 
-## Working Configuration — Driver 595 (CURRENT)
+## 1. Hibernation Gatekeeper Script (`~/scripts/hibernate-safe.sh`)
 
-Sequential hibernate confirmed working 2026-06-12, kernel 6.14.8, Xubuntu 24.04.
+### Behavior & Workflow
+1. **Hostname Guard:** Confirms `$(hostname) == "XPS"`, aborting immediately on any other host.
+2. **Flags Supported:**
+   - `--check`: Runs memory/swap validation and reports headroom without triggering sleep.
+   - `--dry-run`: Prints computed memory statistics and simulates hibernation without executing it.
+3. **Swap Headroom Pre-flight Check:**
+   - Reads `/proc/meminfo`: `MemTotal`, `MemAvailable`, `SwapFree`.
+   - Computes `mem_used = MemTotal - MemAvailable`.
+   - Computes `margin = SwapFree - mem_used`.
+   - If `margin <= 0`, aborts with error: *"Hibernate blocked: not enough free swap for current RAM usage"*.
+4. **Execution:**
+   - Executes: `sudo -n systemctl hibernate`
+   - **Architectural Design Note:** The script intentionally **does not** touch NVIDIA GPU power states, runtime PM, or call `nvidia-smi` directly. All GPU freeze and wake orchestration is delegated cleanly to systemd units.
+5. **Sudoers Permissions:**
+   - `sudo -n systemctl hibernate` succeeds passwordlessly via the rule configured in `/etc/sudoers` or `/etc/sudoers.d/hibernate-user`:
+     ```text
+     <username> ALL=(root) NOPASSWD: /usr/bin/systemctl hibernate
+     ```
+   - *(Note: Configured for the target user).*
 
-### Root cause of sequential hibernate failure on 595
-After wake from first hibernate, kernel runtime PM (`power/control=auto`) puts GPU
-into D3. `nvidia-sleep.sh` then writes "hibernate" to `/proc/driver/nvidia/suspend`
-while GPU is in D3 → driver returns error → `nvidia-hibernate.service` fails →
-kernel tries to freeze an un-prepared GPU → hard freeze.
+---
 
-**Fix:** `ExecStartPre` drop-in sets `power/control=on` right before the proc write.
-This wakes the GPU synchronously from D3 to D0. Fires at hibernate time (after driver
-is fully initialized), unlike the broken tmpfiles.d boot-time approach.
+## 2. Active OS-Level Settings & Kernel Parameters
 
-### NVIDIA module parameters (`/etc/modprobe.d/zzz-nvidia-hibernate.conf`)
+### Kernel Command-Line (`/proc/cmdline`)
+```text
+BOOT_IMAGE=/boot/vmlinuz-6.14.8-061408-generic root=UUID=eabcd191-3bda-4a99-8049-5d1f99b1b352 ro nouveau.modeset=0 resume=UUID=1906b2fa-1a35-4e15-80a9-7bd847dfcfdf quiet splash iommu=pt nvidia.NVreg_PreserveVideoMemoryAllocations=0 nvidia-drm.fbdev=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1 vt.handoff=7
 ```
-options nvidia NVreg_EnableGpuFirmware=0
-options nvidia-drm modeset=1 fbdev=1
-```
-Note: `NVreg_DynamicPowerManagement` and `NVreg_UseKernelSuspendNotifiers` are
-**ignored by driver 595 on TU117M** — both show 0 in `/proc/driver/nvidia/params`
-regardless of what is set. Do not add them; they have no effect.
 
-### systemd services (must be ENABLED)
-```
-nvidia-hibernate.service  — enabled
-nvidia-suspend.service    — enabled
-nvidia-resume.service     — enabled
-```
+Key parameters:
+- `resume=UUID=1906b2fa-1a35-4e15-80a9-7bd847dfcfdf`: Points to dedicated swap partition (~18.0 GiB).
+- `iommu=pt`: Set via `/etc/default/grub.d/99-hibernate-iommu.cfg`. Prevents IOMMU re-mapping hangs during PCI power state transitions on Optimus hardware.
+- `nvidia-drm.fbdev=1`: Set via `/etc/default/grub.d/99-hibernate-override.cfg`. Required on kernel 6.11+ for stable display/console restoration after resume.
+- `nvidia.NVreg_PreserveVideoMemoryAllocations=1`: Set via `/etc/default/grub.d/nvidia-power-management.cfg`. Alphabetically sorts after `99-hibernate-override.cfg`, so `=1` applies at runtime.
 
-### Service drop-ins (THE FIX — must exist)
-`/etc/systemd/system/nvidia-hibernate.service.d/force-d0.conf`
-`/etc/systemd/system/nvidia-suspend.service.d/force-d0.conf`
+### NVIDIA Modprobe Configurations
+- **/etc/modprobe.d/zzz-nvidia-hibernate.conf**:
+  ```ini
+  options nvidia NVreg_EnableGpuFirmware=0
+  options nvidia-drm modeset=1 fbdev=1
+  ```
+  - `NVreg_EnableGpuFirmware=0`: **CRITICAL** on TU117M (Turing). Disables GSP firmware which causes kernel PM freeze deadlock on hibernate.
+- **/etc/modprobe.d/nvidia-graphics-drivers-kms.conf**:
+  ```ini
+  options nvidia_drm modeset=1
+  options nvidia NVreg_PreserveVideoMemoryAllocations=1
+  options nvidia NVreg_TemporaryFilePath=/var
+  ```
+- **/usr/lib/modprobe.d/nvidia-runtimepm.conf**:
+  ```ini
+  options nvidia "NVreg_DynamicPowerManagement=0x02"
+  ```
+
+### Live Runtime Module Parameters (`/proc/driver/nvidia/params`)
+- `EnableGpuFirmware: 0` (GSP disabled)
+- `PreserveVideoMemoryAllocations: 1` (VRAM saved/restored across sleep)
+- `DynamicPowerManagement: 2` (D3cold runtime PM active when idle)
+- `UseKernelSuspendNotifiers: 0`
+
+*(Note: On driver 595 with TU117M, `NVreg_DynamicPowerManagement=0x00` and `NVreg_UseKernelSuspendNotifiers=1` are ignored by the driver; runtime PM operates under the kernel sysfs control).*
+
+---
+
+## 3. NVIDIA Systemd Services & Drop-In Configuration
+
+All three standard NVIDIA sleep services are **ENABLED**:
+- `nvidia-hibernate.service` (Runs Before=`systemd-hibernate.service`)
+- `nvidia-suspend.service` (Runs Before=`systemd-suspend.service`)
+- `nvidia-resume.service` (Runs After=`systemd-suspend.service`, `systemd-hibernate.service`)
+
+### The Pre-Wake Fix Drop-Ins
+- `/etc/systemd/system/nvidia-hibernate.service.d/d0-prewake.conf`
+- `/etc/systemd/system/nvidia-suspend.service.d/d0-prewake.conf`
+
 ```ini
 [Service]
 ExecStartPre=/bin/sh -c 'echo on > /sys/bus/pci/devices/0000:01:00.0/power/control'
 ```
 
-### Sleep hook (`/usr/lib/systemd/system-sleep/nvidia`) — must be ABSENT
-The 595 package hook has **no pre-hibernate case** — it only handles resume.
-With services disabled and hook present, hibernate aborts cleanly (1-second black
-screen). Hook must stay renamed to `nvidia.bak-reinstall`.
-If re-enabled alongside services, the hook adds a duplicate resume call (double-resume).
-
-### GRUB drop-ins in `/etc/default/grub.d/`
-- `99-hibernate-iommu.cfg` — adds `iommu=pt`
-- `99-hibernate-override.cfg` — adds `nvidia.NVreg_PreserveVideoMemoryAllocations=0 nvidia-drm.fbdev=1`
-
-### Other files
-- `/etc/sudoers.d/hibernate-&lt;username&gt;` — passwordless `systemctl hibernate` and `nvidia-smi` for &lt;username&gt;
-- `/usr/lib/systemd/system-sleep/pre-post-sleep.sh` — network/service recovery on post-sleep (root:root 755)
-- `~/scripts/hibernate-safe.sh` — swap headroom check + `sudo -n systemctl hibernate`
+### Mechanism
+- After the first resume from hibernate, kernel runtime PM (`power/control=auto`) places the idle GPU into power state **D3**.
+- Without this drop-in, `nvidia-hibernate.service` runs `nvidia-sleep.sh "hibernate"` which attempts to write to `/proc/driver/nvidia/suspend` while the GPU is in D3. The driver returns `-EIO`, the unit fails, the kernel freezes an unprepared GPU, and the system hard-locks.
+- With `ExecStartPre`, `power/control` is set to `on` immediately before the proc write, waking the GPU synchronously to **D0**.
+- Because this executes at hibernate time rather than boot time, it completely avoids the driver initialization breakage caused by boot-time `tmpfiles.d` approaches.
 
 ---
 
-## What Does NOT Work on Driver 595 / TU117M
+## 4. System-Sleep Hooks Status (Triggers Breakdown)
 
-- `NVreg_DynamicPowerManagement=0x00/0x02` — **ignored**, shows 0 in params regardless
-- `NVreg_UseKernelSuspendNotifiers=1` — **ignored**, shows 0 in params regardless
-- Sleep hook alone (services disabled) — hook has no pre-hibernate case → clean abort
-- `tmpfiles.d` setting `power/control=on` at boot — corrupts driver initialization, first hibernate hard-freezes
-- Service drop-in replacing `ExecStart` with no-VT wrapper — hard freeze (VT switch IS needed; it stops Xorg from rendering to GPU during suspend, even on Optimus)
-- Driver 595 with no drop-in and services enabled — second hibernate hard-freezes (GPU in D3)
+Audited `/usr/lib/systemd/system-sleep/`:
 
----
-
-## Expected Kernel Messages (Normal / Non-Fatal)
-
-```
-[ 172.x] nvidia 0000:01:00.0: PM: pci_pm_freeze(): nv_pmops_freeze [nvidia] returns -5
-[ 172.x] nvidia 0000:01:00.0: PM: failed to freeze async: error -5
-[1816.x] psmouse serio1: elantech: elantech_send_cmd query 0x02 failed
-[1816.x] psmouse serio1: elantech: failed to query capabilities
-```
-
-The nvidia `-5` errors come from the kernel's secondary async PM path — non-fatal, hibernate completes via the services path. The elantech errors are PS/2 timing on resume; touchpad remains functional.
-
----
-
-## Working Configuration — Driver 580 (ROLLBACK TARGET)
-
-If driver 595+ causes regressions, revert to this exact state.
-
-### NVIDIA module parameters (`/etc/modprobe.d/zzz-nvidia-hibernate.conf`)
-```
-options nvidia NVreg_DynamicPowerManagement=0x00
-options nvidia NVreg_EnableGpuFirmware=0
-options nvidia-drm modeset=1 fbdev=1
-```
-
-### systemd services (must be ENABLED)
-```
-nvidia-hibernate.service  — enabled
-nvidia-suspend.service    — enabled
-nvidia-resume.service     — enabled
-```
-
-### GRUB drop-ins in `/etc/default/grub.d/`
-- `99-hibernate-iommu.cfg` — adds `iommu=pt`
-- `99-hibernate-override.cfg` — adds `nvidia.NVreg_PreserveVideoMemoryAllocations=0 nvidia-drm.fbdev=1`
-
----
-
-## Driver 595 vs 580 on TU117M
-
-| | 580 | 595 |
+| Hook File | Status / Permissions | Function & Notes |
 |---|---|---|
-| DPM=0x00 works | Yes — GPU stays at D0 | Ignored |
-| UseKernelSuspendNotifiers | Not valid on 580 | Ignored on TU117M |
-| Sequential hibernate fix | DPM=0x00 | ExecStartPre force-d0 drop-in |
-| Idle GPU power | +2-5W (D0 always) | Normal (D3 allowed, woken only at hibernate) |
+| `/usr/lib/systemd/system-sleep/nvidia` | **PRESENT (755 executable)**<br>*(Restored Jul 28, 2026 by package update)* | Package hook. Contains a `post` resume trigger: calls `/usr/bin/nvidia-sleep.sh "resume"`. Back in June 2026, this was renamed to `.bak-reinstall` to eliminate duplicate resume calls with `nvidia-resume.service`. Package updates reinstated it. Currently, it coexists alongside `nvidia-resume.service` without causing regressions or lockups on this system. |
+| `/usr/lib/systemd/system-sleep/nvidia.bak-reinstall` | **PRESENT (755)**<br>*(Dated Apr 24, 2026)* | Historical backup created during June fix. |
+| `/usr/lib/systemd/system-sleep/pre-post-sleep.sh` | **PRESENT (644 non-executable)** | Custom network & service recovery script (NetworkManager bounce, Syncthing/ZeroTier restart). Because it is mode 644 (not executable), **systemd-sleep does NOT execute it**. Networking and background services currently recover through native OS mechanisms. |
+| Other hooks | `fixbacklight`, `hdparm`, `sysstat.sleep`, `tlp`, `unattended-upgrades` | Standard system/distro maintenance hooks. |
 
 ---
 
-## Root Causes Diagnosed and Fixed
+## 5. Expected Kernel Diagnostic Messages (Normal / Non-Fatal)
 
-### Fix 1 — Removed conflicting nvidia sleep hook
-`/usr/lib/systemd/system-sleep/nvidia` duplicated `nvidia-hibernate.service` and
-`nvidia-resume.service`, causing `nvidia-sleep.sh "resume"` to be called twice on
-wake → driver state corruption. **Action:** Removed (renamed to `.bak-reinstall`).
-
-### Fix 2 — Sudoers for hibernate-safe.sh
-No `/etc/sudoers.d/hibernate-&lt;username&gt;` existed. `hibernate-safe.sh` uses `sudo -n`
-and was silently aborting. **Action:** Created `/etc/sudoers.d/hibernate-&lt;username&gt;`.
-
-### Fix 3 — EnableGpuFirmware=0 (fixed first hibernate freeze)
-Driver 580 regression (issue #922): GSP firmware on TU117M causes kernel PM freeze
-deadlock. **Action:** `NVreg_EnableGpuFirmware=0` with `zzz-` prefix to beat
-`/usr/lib/modprobe.d/nvidia-runtimepm.conf`.
-
-### Fix 4 — DynamicPowerManagement=0x00 (fixed sequential hibernate on 580)
-With DPM=0x01/0x02, GPU enters D3 between hibernations. On second hibernate,
-`nv_pmops_freeze` attempts to save VRAM from an inaccessible GPU → -EIO → hard lockup.
-DPM=0x00 keeps GPU at D0 always. **Action:** `NVreg_DynamicPowerManagement=0x00` (580 only).
-
-### Fix 5 — ExecStartPre force-d0 drop-in (fixed sequential hibernate on 595)
-DPM parameter ignored on 595/TU117M. GPU enters D3 via kernel runtime PM between
-hibernations. ExecStartPre sets `power/control=on` at hibernate time to wake GPU
-synchronously before the proc write. **Action:** Service drop-ins in
-`nvidia-hibernate.service.d/` and `nvidia-suspend.service.d/`.
-
-### Fix 6 — iommu=pt
-Prevents IOMMU re-mapping hangs during PCI power state transitions.
-**Action:** `/etc/default/grub.d/99-hibernate-iommu.cfg`.
+These kernel log entries are known and **non-fatal**:
+```text
+nvidia 0000:01:00.0: PM: pci_pm_freeze(): nv_pmops_freeze [nvidia] returns -5
+nvidia 0000:01:00.0: PM: failed to freeze async: error -5
+psmouse serio1: elantech: elantech_send_cmd query 0x02 failed
+psmouse serio1: elantech: failed to query capabilities
+```
+- **NVIDIA `-5` (EIO) error:** Originates from the kernel's secondary asynchronous PM freeze pass. It is non-fatal; hibernation completes properly through the systemd service path.
+- **Elantech error:** PS/2 bus timing jitter upon resume; the touchpad recovers and functions normally.
 
 ---
 
-## References
-- [NVIDIA/open-gpu-kernel-modules issue #922](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/922)
-- [Arch Linux wiki: NVIDIA power management](https://wiki.archlinux.org/title/NVIDIA/Tips_and_tricks#Preserve_video_memory_after_suspend)
+## 6. What Does NOT Work on Driver 595 / TU117M (Dead Ends Reference)
+
+- `NVreg_DynamicPowerManagement=0x00/0x02` — Ignored by driver 595 on TU117M.
+- `NVreg_UseKernelSuspendNotifiers=1` — Ignored by driver 595 on TU117M.
+- Sleep hook alone with services disabled — Hook has no `pre-hibernate` case; causes clean abort (1-second black screen).
+- `tmpfiles.d` forcing `power/control=on` at boot — Corrupts driver initialization; first hibernate hard-freezes.
+- Replacing `ExecStart` with no-VT wrapper — Causes hard freeze (VT switch is necessary to prevent Xorg from writing to GPU memory during suspend).
+- Services enabled without `d0-prewake.conf` drop-in — Second hibernate hard-freezes due to GPU remaining in D3.
+
+---
+
+## 7. Rollback Reference: Driver 580 Baseline
+
+If ever downgrading to driver 580:
+1. Set `/etc/modprobe.d/zzz-nvidia-hibernate.conf`:
+   ```ini
+   options nvidia NVreg_DynamicPowerManagement=0x00
+   options nvidia NVreg_EnableGpuFirmware=0
+   options nvidia-drm modeset=1 fbdev=1
+   ```
+   *(On 580, `DPM=0x00` keeps the GPU in D0 permanently, drawing ~2-5W extra idle power but preventing the second-hibernate lockup).*
+2. Systemd services `nvidia-hibernate`, `nvidia-suspend`, `nvidia-resume` remain enabled.
+3. Keep `iommu=pt` in `/etc/default/grub.d/99-hibernate-iommu.cfg`.
+
+---
+
+## 8. File Reference Map
+
+| File Path | Description | Current State |
+|---|---|---|
+| `~/scripts/hibernate-safe.sh` | Main user trigger script (swap check + hibernate) | Active (mode 755) |
+| `/etc/sudoers` | Passwordless hibernate rule | Active (`NOPASSWD: /usr/bin/systemctl hibernate`) |
+| `/etc/systemd/system/nvidia-hibernate.service.d/d0-prewake.conf` | D0 pre-wake drop-in for hibernate | Active |
+| `/etc/systemd/system/nvidia-suspend.service.d/d0-prewake.conf` | D0 pre-wake drop-in for suspend | Active |
+| `/etc/modprobe.d/zzz-nvidia-hibernate.conf` | Module options (`EnableGpuFirmware=0`, `fbdev=1`) | Active |
+| `/etc/default/grub.d/99-hibernate-iommu.cfg` | GRUB drop-in for `iommu=pt` | Active |
+| `/etc/default/grub.d/99-hibernate-override.cfg` | GRUB drop-in for `fbdev=1` | Active |
+| `/usr/lib/systemd/system-sleep/nvidia` | Upstream package sleep hook | Active (755, coexisting) |
+| `/usr/lib/systemd/system-sleep/pre-post-sleep.sh` | Post-sleep recovery script | Inactive (mode 644) |
+| `~/temp/hibernate/` | Standalone configuration backup directory | Preserved |
+| `~/temp/xps-9500-hibernate/` | Git repository for XPS hibernate configuration | Preserved |
