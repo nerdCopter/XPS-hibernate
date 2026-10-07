@@ -31,12 +31,17 @@
 4. **Execution:**
    - Executes: `sudo -n systemctl hibernate`
    - **Architectural Design Note:** The script intentionally **does not** touch NVIDIA GPU power states, runtime PM, or call `nvidia-smi` directly. All GPU freeze and wake orchestration is delegated cleanly to systemd units.
-5. **Sudoers Permissions:**
-   - `sudo -n systemctl hibernate` succeeds passwordlessly via the rule configured in `/etc/sudoers` or `/etc/sudoers.d/hibernate-user`:
-     ```text
-     <username> ALL=(root) NOPASSWD: /usr/bin/systemctl hibernate
-     ```
-   - *(Note: Configured for the target user).*
+5. **Post-Wake Service Recovery:**
+   - Immediately upon waking from hibernation, `hibernate-safe.sh` launches a background subshell that:
+     - Polls `nmcli networking connectivity` until NetworkManager reports `full` connectivity (up to 15s timeout).
+     - Restarts `zerotier-one.service` via `sudo -n /usr/bin/systemctl restart zerotier-one.service`.
+     - Restarts `syncthing@$USER.service` via `sudo -n /bin/systemctl restart "syncthing@$USER.service"`.
+     - Sends a lightweight desktop notification confirming service re-establishment.
+6. **Sudoers Permissions:**
+   - Passwordless execution is permitted via rules in `/etc/sudoers`:
+     - `<username> ALL=(root) NOPASSWD: /usr/bin/systemctl hibernate`
+     - `<username> ALL=(root) NOPASSWD: /usr/bin/systemctl restart zerotier-one.service`
+     - `<username> ALL=(root) NOPASSWD: /bin/systemctl restart syncthing@<username>.service`
 
 ---
 

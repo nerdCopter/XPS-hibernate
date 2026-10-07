@@ -42,4 +42,33 @@ if [ "$CHECK_ONLY" = true ]; then echo "Check passed: enough swap headroom."; ex
 if [ "$DRY_RUN"   = true ]; then echo "[DRY-RUN] Would trigger: systemctl hibernate"; exit 0; fi
 
 echo "Triggering hibernation..."
-sudo -n systemctl hibernate
+start=$(date +%s)
+rc=0
+sudo -n systemctl hibernate || rc=$?
+# Wall clock jumps forward across a real hibernation; a fast non-zero exit means failure.
+if (( rc != 0 && $(date +%s) - start < 10 )); then
+  echo "Hibernate failed (exit $rc)."
+  exit "$rc"
+fi
+
+# Post-wake service recovery
+echo "System resumed from hibernation. Re-establishing network services..."
+(
+  # Wait up to 15 seconds for NetworkManager full connectivity
+  for ((i=0; i<15; i++)); do
+    status=$(nmcli networking connectivity 2>/dev/null || true)
+    if [[ "$status" == "full" ]]; then
+      break
+    fi
+    sleep 1
+  done
+
+  # Restart ZeroTier and Syncthing (both allowed in NOPASSWD sudoers)
+  sudo -n /usr/bin/systemctl restart zerotier-one.service 2>/dev/null || true
+  sudo -n /bin/systemctl restart "syncthing@$USER.service" 2>/dev/null || true
+
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -u low "Hibernation Resume" "ZeroTier and Syncthing services re-established." 2>/dev/null || true
+  fi
+) &
+
